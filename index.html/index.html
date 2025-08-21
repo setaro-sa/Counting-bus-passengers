@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>バス乗車チェックアプリ</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        body {
+            font-family: 'Inter', 'Noto Sans JP', sans-serif;
+            overscroll-behavior-x: none;
+        }
+        .table-container {
+            overflow-x: auto;
+            -webkit-overflow-scrolling: touch;
+        }
+        table {
+            border-collapse: separate;
+            border-spacing: 0;
+        }
+        th, td {
+            white-space: nowrap;
+            padding: 0.75rem 1rem;
+            text-align: center;
+        }
+        th:first-child, td:first-child {
+            position: sticky;
+            left: 0;
+            z-index: 10;
+            background-color: inherit;
+        }
+        .custom-checkbox {
+            appearance: none;
+            -webkit-appearance: none;
+            width: 1.75rem;
+            height: 1.75rem;
+            border: 2px solid #cbd5e1; /* slate-300 */
+            border-radius: 0.375rem;
+            cursor: pointer;
+            position: relative;
+            transition: all 0.2s ease-in-out;
+        }
+        .custom-checkbox:checked {
+            background-color: #4f46e5; /* indigo-600 */
+            border-color: #4f46e5;
+        }
+        .custom-checkbox:checked::after {
+            content: '✔';
+            color: white;
+            font-size: 1.25rem;
+            position: absolute;
+            top: 50%;
+            left: 50%;
+            transform: translate(-50%, -50%);
+        }
+        .custom-checkbox:hover {
+            border-color: #6366f1; /* indigo-500 */
+        }
+    </style>
+</head>
+<body class="bg-slate-100 text-slate-800">
+
+    <div class="container mx-auto p-4 sm:p-6 lg:p-8 max-w-7xl">
+        <!-- ヘッダー -->
+        <header class="mb-6">
+            <h1 class="text-3xl font-bold text-slate-700">バス乗車チェックリスト</h1>
+            <p class="text-slate-500 mt-1">メンバーのバス乗車予定をリアルタイムで管理します。</p>
+        </header>
+
+        <!-- メンバー追加フォーム -->
+        <div class="bg-white p-4 rounded-xl shadow-sm mb-6">
+            <form id="add-member-form" class="flex flex-col sm:flex-row items-center gap-3">
+                <label for="member-name" class="sr-only">メンバー名</label>
+                <input type="text" id="member-name" placeholder="新しいメンバー名を入力" class="flex-grow w-full px-4 py-2 border border-slate-300 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 transition">
+                <button type="submit" class="w-full sm:w-auto bg-indigo-600 text-white font-semibold px-6 py-2 rounded-lg hover:bg-indigo-700 transition-colors shadow-md">メンバーを追加</button>
+            </form>
+        </div>
+
+        <!-- チェックリストテーブル -->
+        <div id="table-container" class="table-container bg-white rounded-xl shadow-sm">
+            <div id="loading" class="p-8 text-center text-slate-500">
+                <p>データを読み込んでいます...</p>
+            </div>
+            <table id="checklist-table" class="w-full text-sm hidden">
+                <!-- テーブルのヘッダーとボディはJSで生成 -->
+            </table>
+        </div>
+    </div>
+
+    <!-- Firebase SDK -->
+    <script type="module">
+        import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+        import { getAuth, signInAnonymously, signInWithCustomToken } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+        import { 
+            getFirestore, collection, doc, addDoc, deleteDoc, setDoc, 
+            onSnapshot, query, where, getDocs, writeBatch 
+        } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+        // --- 設定 ---
+        const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : { apiKey: "YOUR_API_KEY", authDomain: "...", projectId: "..." };
+        const appId = typeof __app_id !== 'undefined' ? __app_id : 'bus-checklist-app-default';
+        const BUS_TIMES = ['07:00', '08:00', '09:00', '10:00', '11:00', '12:00', '13:00', '14:00'];
+
+        // --- Firebase 初期化 ---
+        const app = initializeApp(firebaseConfig);
+        const db = getFirestore(app);
+        const auth = getAuth(app);
+
+        const membersCollectionPath = `/artifacts/${appId}/public/data/members`;
+        const statusesCollectionPath = `/artifacts/${appId}/public/data/statuses`;
+
+        // --- DOM要素 ---
+        const addMemberForm = document.getElementById('add-member-form');
+        const memberNameInput = document.getElementById('member-name');
+        const checklistTable = document.getElementById('checklist-table');
+        const loadingIndicator = document.getElementById('loading');
+        
+        // --- アプリケーションの状態 ---
+        let members = [];
+        let statuses = {}; // { "memberId_time": boolean }
+
+        // --- 認証 ---
+        async function authenticate() {
+            try {
+                if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+                    await signInWithCustomToken(auth, __initial_auth_token);
+                } else {
+                    await signInAnonymously(auth);
+                }
+            } catch (error) {
+                console.error("Authentication failed:", error);
+            }
+        }
+
+        // --- 描画処理 ---
+        function renderTable() {
+            if (!members.length) {
+                checklistTable.innerHTML = `
+                    <caption class="p-6 text-slate-500">
+                        まだメンバーが登録されていません。フォームから追加してください。
+                    </caption>`;
+                checklistTable.classList.remove('hidden');
+                loadingIndicator.classList.add('hidden');
+                return;
+            }
+
+            // ヘッダー生成
+            const thead = `
+                <thead>
+                    <tr class="bg-slate-50 border-b border-slate-200">
+                        <th class="sticky left-0 text-left font-semibold text-slate-600 bg-slate-50">メンバー名</th>
+                        ${BUS_TIMES.map(time => `<th>${time}</th>`).join('')}
+                    </tr>
+                </thead>`;
+
+            // ボディ生成
+            const tbody = `
+                <tbody>
+                    ${members.map(member => `
+                        <tr id="row-${member.id}" class="border-b border-slate-200 last:border-b-0 hover:bg-slate-50 transition-colors">
+                            <td class="sticky left-0 text-left font-medium bg-white hover:bg-slate-50">
+                                <div class="flex items-center justify-between">
+                                    <span>${member.name}</span>
+                                    <button data-member-id="${member.id}" class="delete-btn text-slate-400 hover:text-red-500 text-xl px-2">&times;</button>
+                                </div>
+                            </td>
+                            ${BUS_TIMES.map(time => `
+                                <td>
+                                    <input type="checkbox" class="custom-checkbox" 
+                                           data-member-id="${member.id}" 
+                                           data-time="${time}"
+                                           ${statuses[`${member.id}_${time}`] ? 'checked' : ''}>
+                                </td>
+                            `).join('')}
+                        </tr>
+                    `).join('')}
+                </tbody>`;
+
+            // フッター (合計) 生成
+            const tfoot = `
+                <tfoot class="bg-slate-100 font-bold">
+                    <tr class="border-t-2 border-slate-300">
+                        <td class="sticky left-0 text-left bg-slate-100">合計人数</td>
+                        ${BUS_TIMES.map(time => {
+                            const count = members.reduce((sum, member) => {
+                                return sum + (statuses[`${member.id}_${time}`] ? 1 : 0);
+                            }, 0);
+                            return `<td id="total-${time.replace(':', '')}">${count}</td>`;
+                        }).join('')}
+                    </tr>
+                </tfoot>`;
+
+            checklistTable.innerHTML = thead + tbody + tfoot;
+            checklistTable.classList.remove('hidden');
+            loadingIndicator.classList.add('hidden');
+        }
+
+        // --- Firestoreとのやり取り ---
+
+        // メンバーのリアルタイム監視
+        function listenToMembers() {
+            const q = query(collection(db, membersCollectionPath));
+            onSnapshot(q, (snapshot) => {
+                members = snapshot.docs.map(doc => ({ id: doc.id, ...doc.data() }));
+                members.sort((a, b) => a.name.localeCompare(b.name, 'ja')); // 名前順にソート
+                renderTable();
+            }, (error) => console.error("Error listening to members:", error));
+        }
+
+        // ステータスのリアルタイム監視
+        function listenToStatuses() {
+            const q = query(collection(db, statusesCollectionPath));
+            onSnapshot(q, (snapshot) => {
+                statuses = {};
+                snapshot.docs.forEach(doc => {
+                    const data = doc.data();
+                    statuses[`${data.memberId}_${data.time}`] = data.isRiding;
+                });
+                renderTable();
+            }, (error) => console.error("Error listening to statuses:", error));
+        }
+
+        // メンバー追加
+        addMemberForm.addEventListener('submit', async (e) => {
+            e.preventDefault();
+            const name = memberNameInput.value.trim();
+            if (name) {
+                try {
+                    await addDoc(collection(db, membersCollectionPath), { name });
+                    memberNameInput.value = '';
+                } catch (error) {
+                    console.error("Error adding member: ", error);
+                }
+            }
+        });
+
+        // テーブル内のクリックイベント処理 (チェックボックスと削除ボタン)
+        checklistTable.addEventListener('click', async (e) => {
+            const target = e.target;
+
+            // チェックボックスの処理
+            if (target.matches('.custom-checkbox')) {
+                const memberId = target.dataset.memberId;
+                const time = target.dataset.time;
+                const isRiding = target.checked;
+                const docId = `${memberId}_${time}`;
+                try {
+                    await setDoc(doc(db, statusesCollectionPath, docId), { memberId, time, isRiding });
+                } catch (error) {
+                    console.error("Error updating status: ", error);
+                }
+            }
+
+            // 削除ボタンの処理
+            if (target.matches('.delete-btn')) {
+                const memberId = target.dataset.memberId;
+                const memberName = members.find(m => m.id === memberId)?.name || 'このメンバー';
+                if (confirm(`${memberName} をリストから削除します。よろしいですか？`)) {
+                    try {
+                        // 関連するステータスも一括削除
+                        const batch = writeBatch(db);
+                        const statusesQuery = query(collection(db, statusesCollectionPath), where("memberId", "==", memberId));
+                        const statusSnapshot = await getDocs(statusesQuery);
+                        statusSnapshot.forEach(doc => batch.delete(doc.ref));
+                        
+                        // メンバーを削除
+                        batch.delete(doc(db, membersCollectionPath, memberId));
+                        
+                        await batch.commit();
+                    } catch (error) {
+                        console.error("Error deleting member and statuses: ", error);
+                    }
+                }
+            }
+        });
+        
+        // --- アプリケーション開始 ---
+        async function main() {
+            await authenticate();
+            if (auth.currentUser) {
+                listenToMembers();
+                listenToStatuses();
+            } else {
+                console.error("Authentication is required to run the app.");
+                loadingIndicator.innerText = "認証に失敗しました。ページを再読み込みしてください。";
+            }
+        }
+        
+        main();
+
+    </script>
+</body>
+</html>
